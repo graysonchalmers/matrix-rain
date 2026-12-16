@@ -51,6 +51,8 @@ struct MonState {
     sim: Sim,
     last: Instant,
     ptr_base: Option<egui::Pos2>,
+    /// Physical screen cursor position when the saver settled (Windows: real GetCursorPos).
+    cursor_base: Option<(i32, i32)>,
     settle_done: bool,
     #[cfg(windows)]
     hwnd: Option<isize>,
@@ -113,6 +115,7 @@ impl App {
                 sim,
                 last: now,
                 ptr_base: None,
+                cursor_base: None,
                 settle_done: false,
                 #[cfg(windows)]
                 hwnd: if i == 0 { hwnd } else { None },
@@ -273,28 +276,47 @@ impl App {
                 if !st.settle_done {
                     st.settle_done = true;
                     st.ptr_base = cur;
+                    #[cfg(windows)]
+                    {
+                        st.cursor_base = cursor_pos();
+                    }
                 }
                 let mut exit = false;
                 let mut why = String::new();
                 ctx.input(|i| {
                     for e in &i.events {
                         match e {
+                            // Key presses and clicks end the saver; pointer *movement* is checked
+                            // against the real OS cursor below (winit emits synthetic moves when
+                            // the saver windows are created / restyled).
                             egui::Event::Key { .. } | egui::Event::PointerButton { .. } => {
                                 exit = true;
                                 why = format!("{e:?}");
-                            }
-                            egui::Event::PointerMoved(_) => {
-                                if let (Some(b), Some(c)) = (st.ptr_base, cur) {
-                                    if b.distance(c) > 4.0 {
-                                        exit = true;
-                                        why = format!("pointer move {b:?} -> {c:?}");
-                                    }
-                                }
                             }
                             _ => {}
                         }
                     }
                 });
+                #[cfg(windows)]
+                if !exit {
+                    if let (Some(b), Some(c)) = (st.cursor_base, cursor_pos()) {
+                        let dx = (c.0 - b.0) as f32;
+                        let dy = (c.1 - b.1) as f32;
+                        if (dx * dx + dy * dy).sqrt() > 4.0 {
+                            exit = true;
+                            why = format!("cursor {b:?} -> {c:?}");
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                if !exit {
+                    if let (Some(b), Some(c)) = (st.ptr_base, cur) {
+                        if b.distance(c) > 4.0 {
+                            exit = true;
+                            why = format!("pointer move {b:?} -> {c:?}");
+                        }
+                    }
+                }
                 if exit {
                     log_line(&format!("exit viewport={idx} elapsed={elapsed:.2} why={why}"));
                     // Any input on any monitor ends the whole saver.
@@ -307,7 +329,6 @@ impl App {
     #[cfg(windows)]
     fn enforce_monitor_rect(&mut self, idx: usize, title: Option<&str>) {
         let m = self.mons[idx];
-        let target = [m.x, m.y, m.w, m.h];
         if idx > 0 && self.states[idx].hwnd.is_none() {
             if let Some(t) = title {
                 self.states[idx].hwnd = find_window_by_title(t);
@@ -315,6 +336,11 @@ impl App {
         }
         let hwnd = self.states[idx].hwnd;
         strip_dwm_chrome(hwnd, &mut self.states[idx].dwm_done);
+        // Windows 11's DWM reserves a 1 px top inset even on a borderless WS_POPUP window
+        // (ClientToScreen(0,0) lands at rect.top + 1), which left a 1 px uncovered line along the
+        // top of each monitor. Place the window 1 px higher and 1 px taller so the client area
+        // covers the monitor edge to edge.
+        let target = [m.x, m.y - 1, m.w, m.h + 1];
         enforce_rect(hwnd, Some(target), &mut self.states[idx].enforce_count);
     }
 
@@ -467,7 +493,7 @@ impl App {
 
     fn run_config(&mut self, ctx: &egui::Context) {
         let mut changed = false;
-        egui::Window::new(format!("Matrix Rain settings · {STAMP}"))
+        egui::Window::new(format!("Matrix Rain settings · v{}", env!("CARGO_PKG_VERSION")))
             .default_pos([30.0, 30.0])
             .default_width(520.0)
             .resizable(true)
@@ -807,46 +833,72 @@ fn enumerate_monitors() -> Vec<Mon> {
     vec![Mon { x: 0, y: 0, w: 1920, h: 1080, primary: true }]
 }
 
-/// Turn off the Windows 11 DWM accent border / rounded corners on a saver window. A borderless
-/// always-on-top window still gets the focused-window accent outline from DWM, which showed up as
-/// a thin blue line around the primary monitor.
+/// Make a saver window a plain borderless WS_POPUP and switch off the Windows 11 DWM accent
+/// border / rounded corners. eframe's root window is created with WS_CAPTION/WS_BORDER styles,
+/// which leaves a 1 px DWM border line (blue when the accent colour is on, grey otherwise) along
+/// the top of the primary monitor; winit can also re-apply its cached style, so the style check
+/// runs every frame and re-strips when needed.
 #[cfg(windows)]
 fn strip_dwm_chrome(hwnd: Option<isize>, done: &mut bool) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    if *done {
-        return;
-    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
     let Some(h) = hwnd else {
         return;
     };
     let h = h as *mut core::ffi::c_void;
+    let strip = (WS_BORDER | WS_DLGFRAME | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX | WS_SYSMENU) as isize;
     unsafe {
-        // DWMWA_BORDER_COLOR = 34, DWMWA_COLOR_NONE = 0xFFFFFFFE
-        let border: u32 = 0xFFFF_FFFE;
-        let _ = DwmSetWindowAttribute(
-            h,
-            34,
-            &border as *const u32 as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1
-        let corner: u32 = 1;
-        let _ = DwmSetWindowAttribute(
-            h,
-            33,
-            &corner as *const u32 as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        // DWMWA_NCRENDERING_POLICY = 2, DWMNCRP_DISABLED = 1
-        let nc: u32 = 1;
-        let _ = DwmSetWindowAttribute(
-            h,
-            2,
-            &nc as *const u32 as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
+        let style = GetWindowLongPtrW(h, GWL_STYLE);
+        if style & strip != 0 || style & WS_POPUP as isize == 0 {
+            SetWindowLongPtrW(h, GWL_STYLE, (style & !strip) | WS_POPUP as isize);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        if !*done {
+            // DWMWA_BORDER_COLOR = 34, DWMWA_COLOR_NONE = 0xFFFFFFFE
+            let border: u32 = 0xFFFF_FFFE;
+            let hr_border = DwmSetWindowAttribute(
+                h,
+                34,
+                &border as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1
+            let corner: u32 = 1;
+            let hr_corner = DwmSetWindowAttribute(
+                h,
+                33,
+                &corner as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            // DWMWA_NCRENDERING_POLICY = 2, DWMNCRP_DISABLED = 1
+            let nc: u32 = 1;
+            let hr_nc = DwmSetWindowAttribute(
+                h,
+                2,
+                &nc as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            log_line(&format!(
+                "dwm strip hwnd={h:?} hr=({hr_border:#x},{hr_corner:#x},{hr_nc:#x}) style={style:#x} ex={ex:#x}"
+            ));
+            *done = true;
+        }
     }
-    *done = true;
 }
 
 #[cfg(windows)]
@@ -919,6 +971,18 @@ fn embed_preview(hwnd: isize, parent: isize) {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
         }
+    }
+}
+
+#[cfg(windows)]
+fn cursor_pos() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut p) } != 0 {
+        Some((p.x, p.y))
+    } else {
+        None
     }
 }
 

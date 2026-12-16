@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0 - 2026-12-15
+
+- House build stamp (build-stamp standard): every build is stamped
+  `v<version> <emoji> <CODEWORD> · <shortSha> · <date>`, derived deterministically from the commit
+  SHA, date and `Cargo.toml` version. `build.rs` embeds it as `MATRIXRAIN_STAMP` and writes
+  `build-stamp.json`; `tools/build_stamp/build_stamp.py` is the vendored generator (parity-checked
+  against the standard's vectors).
+- Version visible in the product: settings dialog title, header line and footer
+  (`Matrix Rain settings · v0.5.0` + `MatrixRain v0.5.0 ...`), the `/s` fps overlay (stamp under
+  the fps line), `MatrixRain.scr --version`, the startup log line, and the exe's Details tab
+  (File version is now the real Cargo version instead of hardcoded 0.3.0.0; Product version is
+  the stamp).
+- Fix the thin blue/coloured outline around the primary monitor in `/s`: eframe's root window
+  kept WS_CAPTION/WS_BORDER styles, leaving a 1 px DWM border line along the top edge, and
+  Windows 11's DWM reserves a 1 px top inset even on a WS_POPUP window. Saver windows are now
+  re-styled to plain borderless WS_POPUP every frame (winit can re-apply its cached style), DWM
+  border/corner rendering is disabled, and each window is placed 1 px higher and 1 px taller so
+  the client area covers its monitor edge to edge.
+- Pointer-move exit now compares the real OS cursor position (GetCursorPos) against the settle
+  position, so synthetic mouse-move messages emitted while saver windows are created or restyled
+  no longer end the saver instantly.
+
 ## 0.4.0 - 2026-12-15
 
 - Discrete depth planes: new `depth_layers` setting (default 5, 1 to 8). Every tracer belongs to
