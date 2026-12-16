@@ -1,0 +1,383 @@
+use crate::settings::Settings;
+use bytemuck::{Pod, Zeroable};
+
+pub const GLYPH_COUNT: u32 = 55;
+const EMPTY: u8 = 255;
+const NO_HEAD: u16 = 0xffff;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct Instance {
+    pub pos: [f32; 2],
+    pub glyph: u32,
+    pub rgb: [f32; 3],
+    pub alpha: f32,
+    /// Quad expansion around the cell centre (1.0 = glyph fills the cell).
+    pub spread: f32,
+    /// Atlas mip level to sample (higher = blurrier).
+    pub lod: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Cell {
+    ch: u8,
+    intensity: f32,
+    /// Intensity lost per second (1.0 / trail_seconds).
+    decay: f32,
+    bright: f32,
+    /// Depth plane of the tracer that printed this glyph (0 = far, 1 = near).
+    depth: f32,
+    /// Tracer id that currently owns this cell as its head, or NO_HEAD.
+    head: u16,
+    negative: bool,
+    rotator: bool,
+    next_change: f32,
+}
+
+impl Cell {
+    const EMPTY: Cell = Cell {
+        ch: EMPTY,
+        intensity: 0.0,
+        decay: 0.0,
+        bright: 1.0,
+        depth: 1.0,
+        head: NO_HEAD,
+        negative: false,
+        rotator: false,
+        next_change: 0.0,
+    };
+}
+
+struct Tracer {
+    id: u16,
+    col: u32,
+    /// Float row coordinate of the head.
+    head: f32,
+    /// Last integer row the head has passed (may be negative while entering).
+    last_row: i32,
+    speed: f32,
+    trail_len: f32,
+    negative: bool,
+    bright: f32,
+    depth: f32,
+}
+
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+    fn glyph(&mut self) -> u8 {
+        (self.next_u64() % GLYPH_COUNT as u64) as u8
+    }
+}
+
+pub struct Sim {
+    cells: Vec<Cell>,
+    tracers: Vec<Tracer>,
+    col_timers: Vec<f32>,
+    rng: Rng,
+    tracer_counter: u64,
+    splash_timer: f32,
+    pub time: f32,
+    pub cols: u32,
+    pub rows: u32,
+    pub body: Vec<Instance>,
+    pub glow: Vec<Instance>,
+    pub bloom: Vec<Instance>,
+}
+
+impl Sim {
+    pub fn new(s: &Settings) -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x1234_5678);
+        let mut sim = Sim {
+            cells: Vec::new(),
+            tracers: Vec::new(),
+            col_timers: Vec::new(),
+            rng: Rng::new(seed),
+            tracer_counter: 0,
+            splash_timer: 3.0,
+            time: 0.0,
+            cols: 0,
+            rows: s.rows,
+            body: Vec::new(),
+            glow: Vec::new(),
+            bloom: Vec::new(),
+        };
+        sim.resize(s);
+        sim.build_instances(s);
+        sim
+    }
+
+    pub fn resize(&mut self, s: &Settings) {
+        if self.cols != s.columns || self.rows != s.rows {
+            self.cols = s.columns;
+            self.rows = s.rows;
+            self.cells = vec![Cell::EMPTY; self.cols as usize * self.rows as usize];
+            self.tracers.clear();
+            self.col_timers = vec![0.0; self.cols as usize];
+            for t in self.col_timers.iter_mut() {
+                *t = self.rng.f32() * s.column_interval * 1.5;
+            }
+            let cap = self.cells.len();
+            self.body.reserve(cap);
+            self.glow.reserve(cap);
+            self.bloom.reserve(cap);
+            // Build a fully developed screen before the next frame is shown: long enough for
+            // tracers to cross the whole grid and for their trails to form.
+            let warm_secs = (s.rows as f32 / s.speed.max(0.5)) + (s.len_max as f32 / s.speed.max(0.5)) + 1.0;
+            let steps = ((warm_secs * 90.0) as usize).min(2400);
+            let dt = 1.0 / 90.0;
+            for _ in 0..steps {
+                self.step(dt, s, true);
+            }
+        }
+    }
+
+    fn next_tracer_id(&mut self) -> u16 {
+        // Keep ids well below NO_HEAD (0xffff).
+        self.tracer_counter = (self.tracer_counter + 1) % 60000;
+        (self.tracer_counter as u16) + 1
+    }
+
+    fn spawn_tracer(&mut self, col: u32, head: f32, s: &Settings) {
+        let negative = s.negative_every > 0 && (self.tracer_counter % s.negative_every as u64) == 0;
+        let r = self.rng.f32();
+        let trail_len = s.len_min as f32 + (s.len_max - s.len_min) as f32 * r.powf(1.15);
+        let depth = self.rng.f32();
+        let speed = s.speed
+            * (0.62 + 0.38 * depth)
+            * (1.0 + (self.rng.f32() * 2.0 - 1.0) * s.speed_variability);
+        let bright = 1.0 + (self.rng.f32() * 2.0 - 1.0) * s.brightness_variability;
+        let id = self.next_tracer_id();
+        self.tracers.push(Tracer {
+            id,
+            col,
+            head,
+            last_row: head.floor() as i32,
+            speed: speed.max(0.4),
+            trail_len: trail_len.max(2.0),
+            negative,
+            bright: bright.clamp(0.2, 1.5),
+            depth,
+        });
+    }
+
+    pub fn update(&mut self, dt: f32, s: &Settings) {
+        let dt = dt.clamp(0.0, 0.1);
+        if s.columns != self.cols || s.rows != self.rows {
+            self.resize(s);
+        }
+        self.step(dt, s, true);
+        self.build_instances(s);
+    }
+
+    fn step(&mut self, dt: f32, s: &Settings, spawn: bool) {
+        self.time += dt;
+
+        if spawn {
+            // Per-column release timers.
+            let per_col_max = 2usize;
+            for col in 0..self.cols {
+                self.col_timers[col as usize] -= dt;
+                if self.col_timers[col as usize] <= 0.0 {
+                    self.col_timers[col as usize] = s.column_interval * (0.5 + self.rng.f32() * 1.4);
+                    let active = self.tracers.iter().filter(|t| t.col == col).count();
+                    if active < per_col_max {
+                        let head = -1.0 - self.rng.f32() * 1.5;
+                        self.spawn_tracer(col, head, s);
+                    }
+                }
+            }
+            // Occasional splash: several columns release at once.
+            self.splash_timer -= dt;
+            if self.splash_timer <= 0.0 {
+                self.splash_timer = 7.0 + self.rng.f32() * 12.0;
+                let k = 3 + (self.rng.next_u64() % 6) as u32;
+                for _ in 0..k {
+                    let col = (self.rng.next_u64() % self.cols as u64) as u32;
+                    let active = self.tracers.iter().filter(|t| t.col == col).count();
+                    if active < per_col_max {
+                        let head = -1.0 - self.rng.f32() * 1.5;
+                        self.spawn_tracer(col, head, s);
+                    }
+                }
+            }
+        }
+
+        // Fade printed glyphs in place and rotate rotator glyphs.
+        let time = self.time;
+        let gcount = GLYPH_COUNT as u64;
+        let rng = &mut self.rng;
+        for c in self.cells.iter_mut() {
+            if c.ch != EMPTY {
+                if c.intensity > 0.0 {
+                    c.intensity -= c.decay * dt;
+                    if c.intensity <= 0.0 {
+                        c.intensity = 0.0;
+                        c.ch = EMPTY;
+                        c.head = NO_HEAD;
+                        c.rotator = false;
+                        continue;
+                    }
+                    if c.rotator && time >= c.next_change {
+                        c.ch = (rng.next_u64() % gcount) as u8;
+                        c.next_change = time + 0.05 + rng.f32() * 0.35;
+                    }
+                }
+            }
+        }
+
+        // Advance heads; each new row the head enters gets a freshly printed glyph.
+        let cols = self.cols as usize;
+        let rows = self.rows as i32;
+        let mut tracers = std::mem::take(&mut self.tracers);
+        for t in tracers.iter_mut() {
+            t.head += t.speed * dt;
+            let new_row = t.head.floor() as i32;
+            while t.last_row < new_row {
+                // Hand off the old head cell (it stays put and keeps fading).
+                let prev = t.last_row;
+                if prev >= 0 && prev < rows {
+                    let i = prev as usize * cols + t.col as usize;
+                    if self.cells[i].head == t.id {
+                        self.cells[i].head = NO_HEAD;
+                    }
+                }
+                t.last_row += 1;
+                let r = t.last_row;
+                if r >= 0 && r < rows {
+                    let i = r as usize * cols + t.col as usize;
+                    if self.rng.f32() < s.density || r == 0 {
+                        let ch = self.rng.glyph();
+                        let rotator = self.rng.f32() < s.rotator_percent / 100.0;
+                        let decay = t.speed / t.trail_len;
+                        self.cells[i] = Cell {
+                            ch,
+                            intensity: 1.0,
+                            decay,
+                            bright: t.bright,
+                            depth: t.depth,
+                            head: t.id,
+                            negative: t.negative,
+                            rotator,
+                            next_change: self.time + self.rng.f32() * 0.4,
+                        };
+                    }
+                }
+            }
+        }
+        tracers.retain(|t| t.last_row < rows);
+        self.tracers = tracers;
+    }
+
+    fn build_instances(&mut self, s: &Settings) {
+        self.body.clear();
+        self.glow.clear();
+        self.bloom.clear();
+        let cols = self.cols as usize;
+        let rows = self.rows as i32;
+        let fb = s.fade_bottom as i32;
+        let base = s.base_color;
+        let accent = s.accent_color;
+        let glow_on = s.glow_strength > 0.001;
+        let bloom_on = s.bloom_strength > 0.001;
+        let glow_spread = s.glow_expand.clamp(1.0, 1.9);
+        let bloom_spread = (s.glow_expand * 1.0).clamp(1.0, 1.95);
+
+        for (i, c) in self.cells.iter().enumerate() {
+            if c.ch == EMPTY || c.intensity <= 0.02 {
+                continue;
+            }
+            let row = (i / cols) as i32;
+            let col = (i % cols) as u32;
+            let is_head = c.head != NO_HEAD;
+            let ds = s.depth_strength;
+            let d = if ds > 0.001 { c.depth } else { 1.0 };
+            let far = (1.0 - d) * ds;
+            // Depth cues: far planes are dimmer, smaller and blurrier; near planes are fuller.
+            let depth_dim = 1.0 - 0.5 * far;
+            let depth_size = 1.0 - 0.34 * far;
+            let depth_blur = 0.55 * far;
+            let mut inten = c.intensity.min(1.0);
+            if fb > 0 {
+                let from_bottom = (rows - 1 - row) as f32;
+                if from_bottom < fb as f32 {
+                    inten *= (from_bottom + 0.5) / fb as f32;
+                    if inten <= 0.02 {
+                        continue;
+                    }
+                }
+            }
+            let body_a = inten.powf(0.85);
+            let rgb = if is_head {
+                accent
+            } else if c.negative {
+                [base[0] * c.bright * 0.5, base[1] * c.bright * 0.5, base[2] * c.bright * 0.5]
+            } else {
+                [base[0] * c.bright, base[1] * c.bright, base[2] * c.bright]
+            };
+            let lod = (s.char_blur + depth_blur + (1.0 - inten).powi(2) * s.trail_blur).clamp(0.0, 1.9);
+            let body_dim = if is_head { 1.0 - 0.3 * far } else { depth_dim };
+
+            self.body.push(Instance {
+                pos: [col as f32, row as f32],
+                glyph: c.ch as u32,
+                rgb,
+                alpha: (body_a * body_dim).clamp(0.0, 1.0),
+                spread: depth_size,
+                lod,
+            });
+
+            if glow_on && (is_head || inten > 0.2) {
+                let g = if is_head {
+                    1.0
+                } else {
+                    inten * inten * inten
+                };
+                let depth_glow = 0.45 + 0.9 * d;
+                let ga = (g * s.glow_strength * depth_glow).clamp(0.0, 1.5);
+                if ga > 0.03 {
+                    self.glow.push(Instance {
+                        pos: [col as f32, row as f32],
+                        glyph: c.ch as u32,
+                        rgb,
+                        alpha: ga,
+                        spread: glow_spread * (0.8 + 0.2 * d),
+                        lod: (s.char_blur + depth_blur + 0.55).clamp(0.0, 1.95),
+                    });
+                }
+            }
+            if bloom_on && (is_head || inten > 0.5) {
+                let b = if is_head { 1.0 } else { inten * inten };
+                let depth_bloom = 0.4 + 0.8 * d;
+                let ba = (b * s.bloom_strength * depth_bloom).clamp(0.0, 1.5);
+                if ba > 0.03 {
+                    self.bloom.push(Instance {
+                        pos: [col as f32, row as f32],
+                        glyph: c.ch as u32,
+                        rgb,
+                        alpha: ba,
+                        spread: bloom_spread * (0.8 + 0.2 * d),
+                        lod: (s.char_blur + depth_blur + 1.05).clamp(0.0, 1.95),
+                    });
+                }
+            }
+        }
+    }
+}

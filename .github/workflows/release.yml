@@ -1,0 +1,27 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  windows-zip:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Stage
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item target/release/matrix-rain.exe stage/MatrixRain.scr
+          Copy-Item scripts/install.ps1, scripts/uninstall.ps1, README.md, LICENSE stage
+          Compress-Archive -Path stage/* -DestinationPath "MatrixRain-$ver-win64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MatrixRain-win64
+          path: MatrixRain-*-win64.zip
