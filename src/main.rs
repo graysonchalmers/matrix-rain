@@ -9,6 +9,10 @@ use settings::Settings;
 use sim::Sim;
 use std::time::{Duration, Instant};
 
+/// House build stamp: `v<version> <emoji> <CODEWORD> · <shortSha> · <date>` (see build.rs and
+/// `_agent-commons/reference/build-stamp-standard.md`). Baked in at build time.
+const STAMP: &str = env!("MATRIXRAIN_STAMP");
+
 /// Diagnostic logging: stderr, or a file when `MATRIXRAIN_LOG` names one (the release build is a
 /// GUI-subsystem binary, so a console-less launch has no stderr).
 fn log_line(msg: &str) {
@@ -51,6 +55,8 @@ struct MonState {
     #[cfg(windows)]
     hwnd: Option<isize>,
     enforce_count: u32,
+    /// True once the DWM accent border / rounded corners have been switched off for this window.
+    dwm_done: bool,
 }
 
 struct App {
@@ -111,6 +117,7 @@ impl App {
                 #[cfg(windows)]
                 hwnd: if i == 0 { hwnd } else { None },
                 enforce_count: 0,
+                dwm_done: false,
             });
         }
         #[cfg(windows)]
@@ -246,6 +253,13 @@ impl App {
                 egui::FontId::monospace(18.0),
                 egui::Color32::from_rgb(180, 255, 190),
             );
+            ui.painter().text(
+                rect.left_top() + egui::vec2(12.0, 30.0),
+                egui::Align2::LEFT_TOP,
+                STAMP,
+                egui::FontId::monospace(14.0),
+                egui::Color32::from_rgb(120, 190, 130),
+            );
         }
 
         // Saver input handling for this viewport.
@@ -300,6 +314,7 @@ impl App {
             }
         }
         let hwnd = self.states[idx].hwnd;
+        strip_dwm_chrome(hwnd, &mut self.states[idx].dwm_done);
         enforce_rect(hwnd, Some(target), &mut self.states[idx].enforce_count);
     }
 
@@ -452,12 +467,14 @@ impl App {
 
     fn run_config(&mut self, ctx: &egui::Context) {
         let mut changed = false;
-        egui::Window::new("Matrix Rain settings")
+        egui::Window::new(format!("Matrix Rain settings · {STAMP}"))
             .default_pos([30.0, 30.0])
             .default_width(520.0)
             .resizable(true)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label(egui::RichText::new(format!("MatrixRain {STAMP}")).strong());
+                    ui.separator();
                     ui.heading("Grid & speed");
                     changed |= ui
                         .add(egui::Slider::new(&mut self.settings.speed, 1.0..=40.0).text("Speed (rows/s)"))
@@ -569,6 +586,7 @@ impl App {
                         ui.label(st);
                     }
                     ui.label(format!("File: {}", settings::settings_path().display()));
+                    ui.label(egui::RichText::new(format!("Build: {STAMP}")).weak().small());
                 });
             });
         if changed {
@@ -789,6 +807,48 @@ fn enumerate_monitors() -> Vec<Mon> {
     vec![Mon { x: 0, y: 0, w: 1920, h: 1080, primary: true }]
 }
 
+/// Turn off the Windows 11 DWM accent border / rounded corners on a saver window. A borderless
+/// always-on-top window still gets the focused-window accent outline from DWM, which showed up as
+/// a thin blue line around the primary monitor.
+#[cfg(windows)]
+fn strip_dwm_chrome(hwnd: Option<isize>, done: &mut bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    if *done {
+        return;
+    }
+    let Some(h) = hwnd else {
+        return;
+    };
+    let h = h as *mut core::ffi::c_void;
+    unsafe {
+        // DWMWA_BORDER_COLOR = 34, DWMWA_COLOR_NONE = 0xFFFFFFFE
+        let border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            h,
+            34,
+            &border as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1
+        let corner: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            h,
+            33,
+            &corner as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // DWMWA_NCRENDERING_POLICY = 2, DWMNCRP_DISABLED = 1
+        let nc: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            h,
+            2,
+            &nc as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    *done = true;
+}
+
 #[cfg(windows)]
 fn enforce_rect(hwnd: Option<isize>, target: Option<[i32; 4]>, count: &mut u32) {
     use windows_sys::Win32::Foundation::RECT;
@@ -913,11 +973,17 @@ fn main() {
         );
     }
 
+    if std::env::args().skip(1).any(|a| matches!(a.as_str(), "--version" | "-V" | "/version")) {
+        println!("MatrixRain {STAMP}");
+        return;
+    }
+
     let args = parse_args();
     let settings = settings::load();
     let (vx, vy, vw, vh, dpi_scale) = desktop_metrics();
     let monitors = enumerate_monitors();
     let root_mon = monitors[0];
+    log_line(&format!("matrix-rain {STAMP}"));
     log_line(&format!(
         "matrix-rain: virtual desktop points x={vx} y={vy} w={vw} h={vh} scale={dpi_scale} monitors={:?}",
         monitors

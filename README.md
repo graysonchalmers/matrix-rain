@@ -35,6 +35,26 @@ negative streams) and rebuilds it from scratch:
 
 No code or assets from the original screensaver are used.
 
+## Version & build stamp
+
+MatrixRain follows the house build-stamp standard
+(`_agent-commons/reference/build-stamp-standard.md`). Every build is stamped from its commit:
+
+```
+v0.5.0 🦑 EMBER · 4a1c2f · 2026-09-06
+```
+
+- derived deterministically from the commit SHA (emoji from the first 8 hex digits, codeword from
+  the next 8) and the commit date, with the version taken from `Cargo.toml`
+- generated at build time by `build.rs` (embedded in the binary as `MATRIXRAIN_STAMP` and written
+  to `build-stamp.json`); `python tools/build_stamp/build_stamp.py --print` prints the same stamp
+- where to see it: the settings dialog title and header (`MatrixRain.scr /c`), the fps overlay in
+  `/s` when `show_fps` is on, `MatrixRain.scr --version`, the startup log line, and the exe's
+  Details tab (Product version / File version)
+- rebuilds reuse an existing `build-stamp.json` when its commit is an ancestor of HEAD and its
+  version matches `Cargo.toml`, so the stamp of a release stays fixed after the stamp file itself
+  is committed
+
 ## Install
 
 Requirements: Windows 10/11, a GPU with Vulkan/DX12 support (wgpu). The build is a single
