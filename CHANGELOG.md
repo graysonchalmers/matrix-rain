@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - 2026-12-15
+## v0.5.0 🐢 ANGER · 88a372 · 2026-12-15
 
 - House build stamp (build-stamp standard): every build is stamped
   `v<version> <emoji> <CODEWORD> · <shortSha> · <date>`, derived deterministically from the commit

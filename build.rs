@@ -107,6 +107,9 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=tools/build_stamp/bip39-1024.txt");
+    // Re-derive the stamp when the checked-out commit changes.
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/refs/heads/main");
     println!("cargo:rerun-if-env-changed=MATRIXRAIN_STAMP_SHA");
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
