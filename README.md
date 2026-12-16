@@ -78,13 +78,13 @@ fall back to defaults. Copy the file to share a preset.
 | `brightness_variability` | 0.25 | +/- brightness spread per tracer |
 | `negative_every` | 8 | Every Nth tracer prints dim (0 = off) |
 | `base_color` | [0.46, 0.86, 0.48] | Body glyph colour |
-| `accent_color` | [0.85, 1.0, 0.92] | Head / glow colour |
+| `accent_color` | [0.88, 1.0, 0.94] | Head / glow colour |
 | `char_blur` | 0.26 | Per-character blur (atlas mip offset, 0 = crisp) |
-| `trail_blur` | 0.60 | Extra blur on fading trail glyphs |
-| `glow_strength` | 1.0 | Additive glow strength |
-| `glow_expand` | 1.65 | Glow spread (1.0-2.0) |
-| `bloom_strength` | 0.55 | Wide soft bloom pass strength |
-| `depth_strength` | 0.65 | Depth layering (far streams dim/small/soft/slow) |
+| `trail_blur` | 0.62 | Extra blur on fading trail glyphs |
+| `glow_strength` | 1.15 | Additive glow strength |
+| `glow_expand` | 1.80 | Glow spread (1.0-2.0) |
+| `bloom_strength` | 0.70 | Wide soft bloom pass strength (heads also get a wide halo) |
+| `depth_strength` | 0.75 | Depth layering (far streams dim/cool/small/soft/slow; near slightly oversized) |
 | `fade_bottom` | 6 | Rows of bottom-edge fade |
 | `show_fps` | false | Small fps counter in the corner |
 

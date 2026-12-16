@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-15
+
+- More glow and depth at no measurable cost: brighter glow and bloom defaults, wide soft halo
+  around each tracer head (one extra quad per head), near streams slightly oversized, far
+  streams cooler/dimmer/softer/smaller/slower.
+
 ## 0.1.0 - 2026-12-15
 
 - First public release.

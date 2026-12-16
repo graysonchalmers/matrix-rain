@@ -312,7 +312,9 @@ impl Sim {
             let far = (1.0 - d) * ds;
             // Depth cues: far planes are dimmer, smaller and blurrier; near planes are fuller.
             let depth_dim = 1.0 - 0.5 * far;
-            let depth_size = 1.0 - 0.34 * far;
+            // Near planes are slightly oversized (spread > 1 overlaps neighbouring cells for a
+            // layered, in-front-of look); far planes shrink.
+            let depth_size = 1.12 - 0.42 * far;
             let depth_blur = 0.55 * far;
             let mut inten = c.intensity.min(1.0);
             if fb > 0 {
@@ -325,13 +327,19 @@ impl Sim {
                 }
             }
             let body_a = inten.powf(0.85);
-            let rgb = if is_head {
+            let mut rgb = if is_head {
                 accent
             } else if c.negative {
                 [base[0] * c.bright * 0.5, base[1] * c.bright * 0.5, base[2] * c.bright * 0.5]
             } else {
                 [base[0] * c.bright, base[1] * c.bright, base[2] * c.bright]
             };
+            // Far planes drift slightly cooler (less red, a little more blue).
+            if !is_head && far > 0.0 {
+                rgb[0] *= 1.0 - 0.35 * far;
+                rgb[1] *= 1.0 - 0.05 * far;
+                rgb[2] *= 1.0 + 0.25 * far;
+            }
             let lod = (s.char_blur + depth_blur + (1.0 - inten).powi(2) * s.trail_blur).clamp(0.0, 1.9);
             let body_dim = if is_head { 1.0 - 0.3 * far } else { depth_dim };
 
@@ -375,6 +383,18 @@ impl Sim {
                         alpha: ba,
                         spread: bloom_spread * (0.8 + 0.2 * d),
                         lod: (s.char_blur + depth_blur + 1.05).clamp(0.0, 1.95),
+                    });
+                }
+                if is_head {
+                    // Extra wide, very soft halo around each tracer head. One extra quad per
+                    // head only, so the fill cost stays negligible.
+                    self.bloom.push(Instance {
+                        pos: [col as f32, row as f32],
+                        glyph: c.ch as u32,
+                        rgb: accent,
+                        alpha: (s.bloom_strength * 0.85).clamp(0.0, 1.5),
+                        spread: (s.glow_expand * 1.08).clamp(1.0, 1.98),
+                        lod: (s.char_blur + 1.55).clamp(0.0, 1.98),
                     });
                 }
             }
