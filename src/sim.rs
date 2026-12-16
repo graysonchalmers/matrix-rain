@@ -32,6 +32,8 @@ struct Cell {
     negative: bool,
     rotator: bool,
     next_change: f32,
+    /// Event flash overlay (0..1): tinted toward the accent colour and pushed into glow/bloom.
+    burst: f32,
 }
 
 impl Cell {
@@ -45,6 +47,7 @@ impl Cell {
         negative: false,
         rotator: false,
         next_change: 0.0,
+        burst: 0.0,
     };
 }
 
@@ -91,6 +94,10 @@ pub struct Sim {
     rng: Rng,
     tracer_counter: u64,
     splash_timer: f32,
+    burst_timer: f32,
+    lightning_timer: f32,
+    /// Whole-screen lightning flash strength, decays to 0.
+    flash: f32,
     pub time: f32,
     pub cols: u32,
     pub rows: u32,
@@ -100,11 +107,23 @@ pub struct Sim {
 }
 
 impl Sim {
-    pub fn new(s: &Settings) -> Self {
+    /// Create a sim with its own random stream; `salt` keeps per-monitor sims independent.
+    pub fn new_seeded(s: &Settings, salt: u64) -> Self {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x1234_5678);
+            .unwrap_or(0x1234_5678)
+            ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let burst_timer = if s.burst_interval > 0.001 {
+            (s.burst_interval * 0.4) * (0.3 + (seed & 0xffff) as f32 / 65536.0)
+        } else {
+            0.0
+        };
+        let lightning_timer = if s.lightning_interval > 0.001 {
+            (s.lightning_interval * 0.4) * (0.3 + ((seed >> 16) & 0xffff) as f32 / 65536.0)
+        } else {
+            0.0
+        };
         let mut sim = Sim {
             cells: Vec::new(),
             tracers: Vec::new(),
@@ -112,6 +131,9 @@ impl Sim {
             rng: Rng::new(seed),
             tracer_counter: 0,
             splash_timer: 3.0,
+            burst_timer,
+            lightning_timer,
+            flash: 0.0,
             time: 0.0,
             cols: 0,
             rows: s.rows,
@@ -220,6 +242,27 @@ impl Sim {
             }
         }
 
+        // Optional events: glyph bursts and lightning flashes (off by default).
+        if spawn {
+            if s.burst_interval > 0.001 {
+                self.burst_timer -= dt;
+                if self.burst_timer <= 0.0 {
+                    self.burst_timer = (s.burst_interval * (0.6 + self.rng.f32() * 0.8)).max(0.5);
+                    self.spawn_burst(s);
+                }
+            }
+            if s.lightning_interval > 0.001 {
+                self.lightning_timer -= dt;
+                if self.lightning_timer <= 0.0 {
+                    self.lightning_timer = (s.lightning_interval * (0.6 + self.rng.f32() * 0.8)).max(0.5);
+                    self.flash = 1.0;
+                }
+            }
+        }
+        if self.flash > 0.0 {
+            self.flash = (self.flash - dt * 3.6).max(0.0);
+        }
+
         // Fade printed glyphs in place and rotate rotator glyphs.
         let time = self.time;
         let gcount = GLYPH_COUNT as u64;
@@ -238,6 +281,9 @@ impl Sim {
                     if c.rotator && time >= c.next_change {
                         c.ch = (rng.next_u64() % gcount) as u8;
                         c.next_change = time + 0.05 + rng.f32() * 0.35;
+                    }
+                    if c.burst > 0.0 {
+                        c.burst = (c.burst - dt * 2.6).max(0.0);
                     }
                 }
             }
@@ -277,6 +323,7 @@ impl Sim {
                             negative: t.negative,
                             rotator,
                             next_change: self.time + self.rng.f32() * 0.4,
+                            burst: 0.0,
                         };
                     }
                 }
@@ -284,6 +331,52 @@ impl Sim {
         }
         tracers.retain(|t| t.last_row < rows);
         self.tracers = tracers;
+    }
+
+    /// A localised patch of freshly printed, bright glyphs that flashes and fades (burst event).
+    fn spawn_burst(&mut self, _s: &Settings) {
+        let cols = self.cols as i32;
+        let rows = self.rows as i32;
+        if cols < 4 || rows < 4 {
+            return;
+        }
+        let cx = (self.rng.f32() * cols as f32).floor() as i32;
+        let cy = (self.rng.f32() * rows as f32).floor() as i32;
+        let rx = 3.0 + self.rng.f32() * 5.0;
+        let ry = 4.0 + self.rng.f32() * 8.0;
+        let x0 = (cx - rx as i32).max(0);
+        let x1 = (cx + rx as i32).min(cols - 1);
+        let y0 = (cy - ry as i32).max(0);
+        let y1 = (cy + ry as i32).min(rows - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = (x - cx) as f32 / rx;
+                let dy = (y - cy) as f32 / ry;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 1.0 {
+                    let falloff = 1.0 - 0.65 * d2;
+                    let i = y as usize * cols as usize + x as usize;
+                    let ch = self.rng.glyph();
+                    let rotator = self.rng.f32() < 0.25;
+                    let decay = 1.6 + self.rng.f32() * 0.8;
+                    let bright = 1.15 + 0.25 * falloff;
+                    let depth = 0.85 + 0.15 * falloff;
+                    let next_change = self.time + self.rng.f32() * 0.25;
+                    self.cells[i] = Cell {
+                        ch,
+                        intensity: 0.75 + 0.25 * falloff,
+                        decay,
+                        bright,
+                        depth,
+                        head: NO_HEAD,
+                        negative: false,
+                        rotator,
+                        next_change,
+                        burst: falloff.min(1.0),
+                    };
+                }
+            }
+        }
     }
 
     fn build_instances(&mut self, s: &Settings) {
@@ -299,6 +392,8 @@ impl Sim {
         let bloom_on = s.bloom_strength > 0.001;
         let glow_spread = s.glow_expand.clamp(1.0, 1.9);
         let bloom_spread = (s.glow_expand * 1.0).clamp(1.0, 1.95);
+        let fl = self.flash.clamp(0.0, 1.0);
+        let flash_k = fl * 0.25;
 
         for (i, c) in self.cells.iter().enumerate() {
             if c.ch == EMPTY || c.intensity <= 0.02 {
@@ -340,6 +435,19 @@ impl Sim {
                 rgb[1] *= 1.0 - 0.05 * far;
                 rgb[2] *= 1.0 + 0.25 * far;
             }
+            // Burst cells glow in the accent colour; a lightning flash lifts colours toward white.
+            let burst = c.burst.clamp(0.0, 1.0);
+            if burst > 0.001 {
+                let k = (burst * 0.9).min(1.0);
+                for ch in 0..3 {
+                    rgb[ch] += (accent[ch] - rgb[ch]) * k;
+                }
+            }
+            if flash_k > 0.0 {
+                for ch in rgb.iter_mut() {
+                    *ch += (1.0 - *ch) * flash_k;
+                }
+            }
             let lod = (s.char_blur + depth_blur + (1.0 - inten).powi(2) * s.trail_blur).clamp(0.0, 1.9);
             let body_dim = if is_head { 1.0 - 0.3 * far } else { depth_dim };
 
@@ -347,19 +455,21 @@ impl Sim {
                 pos: [col as f32, row as f32],
                 glyph: c.ch as u32,
                 rgb,
-                alpha: (body_a * body_dim).clamp(0.0, 1.0),
+                alpha: (body_a * body_dim + fl * 0.18).clamp(0.0, 1.0),
                 spread: depth_size,
                 lod,
             });
 
-            if glow_on && (is_head || inten > 0.2) {
+            if glow_on && (is_head || inten > 0.2 || burst > 0.05) {
                 let g = if is_head {
                     1.0
                 } else {
                     inten * inten * inten
                 };
                 let depth_glow = 0.45 + 0.9 * d;
-                let ga = (g * s.glow_strength * depth_glow).clamp(0.0, 1.5);
+                let ga = (g * s.glow_strength * depth_glow * (1.0 + fl * 1.2)
+                    + burst * s.glow_strength * 0.9)
+                    .clamp(0.0, 1.5);
                 if ga > 0.03 {
                     self.glow.push(Instance {
                         pos: [col as f32, row as f32],
@@ -371,10 +481,12 @@ impl Sim {
                     });
                 }
             }
-            if bloom_on && (is_head || inten > 0.5) {
+            if bloom_on && (is_head || inten > 0.5 || burst > 0.05) {
                 let b = if is_head { 1.0 } else { inten * inten };
                 let depth_bloom = 0.4 + 0.8 * d;
-                let ba = (b * s.bloom_strength * depth_bloom).clamp(0.0, 1.5);
+                let ba = (b * s.bloom_strength * depth_bloom * (1.0 + fl * 0.8)
+                    + burst * s.bloom_strength * 0.8)
+                    .clamp(0.0, 1.5);
                 if ba > 0.03 {
                     self.bloom.push(Instance {
                         pos: [col as f32, row as f32],

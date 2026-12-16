@@ -44,6 +44,10 @@ pub struct Settings {
     pub depth_strength: f32,
     /// Rows over which printed glyphs fade out at the bottom edge (0 = hard cut).
     pub fade_bottom: u32,
+    /// Mean seconds between glyph burst events (0 disables).
+    pub burst_interval: f32,
+    /// Mean seconds between whole-screen lightning flashes (0 disables).
+    pub lightning_interval: f32,
     /// Draw an fps counter in the corner.
     pub show_fps: bool,
 }
@@ -71,6 +75,8 @@ impl Default for Settings {
             bloom_strength: 0.70,
             depth_strength: 0.75,
             fade_bottom: 6,
+            burst_interval: 0.0,
+            lightning_interval: 0.0,
             show_fps: false,
         }
     }
@@ -95,6 +101,8 @@ impl Settings {
         self.bloom_strength = self.bloom_strength.clamp(0.0, 1.5);
         self.depth_strength = self.depth_strength.clamp(0.0, 1.0);
         self.fade_bottom = self.fade_bottom.min(self.rows);
+        self.burst_interval = self.burst_interval.clamp(0.0, 600.0);
+        self.lightning_interval = self.lightning_interval.clamp(0.0, 600.0);
         for c in self.base_color.iter_mut().chain(self.accent_color.iter_mut()) {
             *c = c.clamp(0.0, 1.0);
         }

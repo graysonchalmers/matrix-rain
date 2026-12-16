@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod render;
 mod settings;
 mod sim;
@@ -7,20 +9,56 @@ use settings::Settings;
 use sim::Sim;
 use std::time::{Duration, Instant};
 
+/// Diagnostic logging: stderr, or a file when `MATRIXRAIN_LOG` names one (the release build is a
+/// GUI-subsystem binary, so a console-less launch has no stderr).
+fn log_line(msg: &str) {
+    if let Ok(path) = std::env::var("MATRIXRAIN_LOG") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{msg}");
+        }
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Mode {
     Saver,
     Config,
-    Preview,
+    Preview { parent: Option<isize> },
     Shot { path: String, secs: f32 },
     Frames { dir: String, count: u32, interval: Duration, warmup: f32 },
+}
+
+/// One monitor's physical-pixel rect on the virtual desktop.
+#[derive(Clone, Copy, Debug, Default)]
+struct Mon {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    primary: bool,
+}
+
+/// Per-window simulation and input state. In `/s` mode there is one per monitor: each monitor
+/// runs its own simulation, random stream and timers (independent clocks).
+struct MonState {
+    sim: Sim,
+    last: Instant,
+    ptr_base: Option<egui::Pos2>,
+    settle_done: bool,
+    #[cfg(windows)]
+    hwnd: Option<isize>,
+    enforce_count: u32,
 }
 
 struct App {
     mode: Mode,
     settings: Settings,
-    sim: Sim,
-    last: Instant,
+    mons: Vec<Mon>,
+    states: Vec<MonState>,
+    system_scale: f32,
     start: Instant,
     frames: u64,
     total_frames: u64,
@@ -28,17 +66,13 @@ struct App {
     fps_now: f32,
     shot_sent: bool,
     saved_status: Option<String>,
-    // Frames-mode state
     gif_pending: bool,
     gif_count: u32,
     gif_next: Option<Instant>,
-    /// Fullscreen placement stage for saver mode (0 = not yet placed, 1 = placed).
-    settle_done: bool,
-    ptr_base: Option<egui::Pos2>,
     #[cfg(windows)]
     hwnd: Option<isize>,
-    saver_px: Option<[i32; 4]>,
-    enforce_count: u32,
+    #[cfg(windows)]
+    preview_embedded: bool,
     fps_log: bool,
     fps_log_last: Instant,
 }
@@ -48,7 +82,8 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         mode: Mode,
         settings: Settings,
-        saver_px: Option<[i32; 4]>,
+        mons: Vec<Mon>,
+        system_scale: f32,
     ) -> Self {
         #[cfg(windows)]
         let hwnd: Option<isize> = {
@@ -62,13 +97,44 @@ impl App {
             let res = render::create_resources(&rs.device, &rs.queue, rs.target_format);
             rs.renderer.write().callback_resources.insert(res);
         }
-        let sim = Sim::new(&settings);
         let now = Instant::now();
+        let is_saver = matches!(&mode, Mode::Saver);
+        let state_count = if is_saver { mons.len().max(1) } else { 1 };
+        let mut states = Vec::with_capacity(state_count);
+        for i in 0..state_count {
+            let sim = Sim::new_seeded(&settings, i as u64 + 1);
+            states.push(MonState {
+                sim,
+                last: now,
+                ptr_base: None,
+                settle_done: false,
+                #[cfg(windows)]
+                hwnd: if i == 0 { hwnd } else { None },
+                enforce_count: 0,
+            });
+        }
+        #[cfg(windows)]
+        let preview_parent = match &mode {
+            Mode::Preview { parent } => *parent,
+            _ => None,
+        };
+        // In the Control Panel preview the parent dialog can close (and destroy our child window)
+        // without us getting another frame: watch the parent and exit with it.
+        #[cfg(windows)]
+        if let Some(p) = preview_parent {
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(120));
+                if !is_window_alive(p) {
+                    std::process::exit(0);
+                }
+            });
+        }
         App {
             mode,
             settings,
-            sim,
-            last: now,
+            mons,
+            states,
+            system_scale,
             start: now,
             frames: 0,
             total_frames: 0,
@@ -79,64 +145,100 @@ impl App {
             gif_pending: false,
             gif_count: 0,
             gif_next: None,
-            settle_done: false,
-            ptr_base: None,
             #[cfg(windows)]
             hwnd,
-            saver_px,
-            enforce_count: 0,
+            #[cfg(windows)]
+            preview_embedded: false,
             fps_log: std::env::var("MATRIXRAIN_FPS").is_ok(),
             fps_log_last: now,
         }
     }
 
-    fn run_saver(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32();
-        self.last = now;
-
-        // Grid columns follow the window aspect so glyph cells keep their shape when the window
-        // spans several monitors. `columns` in the settings is defined for a 16:10 primary
-        // monitor (2880x1800, matching the original preset's 218x112 grid).
-        let rect = ui.max_rect();
-        let aspect = rect.width() / rect.height().max(1.0);
-        let cols_eff = ((self.settings.columns as f32) * (aspect / 1.6)).round().clamp(8.0, 1600.0) as u32;
+    /// Simulation grid for this window: columns follow the window aspect for the saver, while
+    /// the Control Panel preview box gets a fixed cell size so glyphs stay legible when tiny.
+    fn effective_settings(&self, idx: usize, rect: egui::Rect, ppp: f32) -> Settings {
         let mut eff = self.settings.clone();
-        eff.columns = cols_eff;
-        self.sim.update(dt, &eff);
-
-        self.frames += 1;
-        self.total_frames += 1;
-        let fps_elapsed = now.duration_since(self.fps_last).as_secs_f32();
-        if fps_elapsed >= 0.5 {
-            self.fps_now = self.frames as f32 / fps_elapsed;
-            self.frames = 0;
-            self.fps_last = now;
+        match &self.mode {
+            Mode::Preview { .. } => {
+                let wpx = rect.width() * ppp;
+                let hpx = rect.height() * ppp;
+                eff.columns = ((wpx / 8.0).round() as i32).clamp(12, 400) as u32;
+                eff.rows = ((hpx / 8.0).round() as i32).clamp(8, 260) as u32;
+                eff.fade_bottom = eff.fade_bottom.min(eff.rows / 4);
+            }
+            _ => {
+                // Columns are defined for a 16:10 reference window (2880x1800 primary, matching
+                // the original 218x112 preset); scale them so glyph cells keep their shape.
+                let aspect = rect.width() / rect.height().max(1.0);
+                eff.columns = ((self.settings.columns as f32) * (aspect / 1.6))
+                    .round()
+                    .clamp(8.0, 1600.0) as u32;
+                let _ = idx;
+            }
         }
-        if self.fps_log && now.duration_since(self.fps_log_last).as_secs_f32() >= 1.5 {
-            self.fps_log_last = now;
-            eprintln!(
-                "fps={:.1} grid={}x{} body={} glow={} bloom={}",
-                self.fps_now,
-                self.sim.cols,
-                self.sim.rows,
-                self.sim.body.len(),
-                self.sim.glow.len(),
-                self.sim.bloom.len()
-            );
+        eff.sanitize();
+        eff
+    }
+
+    /// Advance and paint one monitor's simulation into `ui` (the current viewport).
+    fn draw_monitor(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let now = Instant::now();
+        let rect = ui.max_rect();
+        let ppp = ui.ctx().pixels_per_point();
+        let eff = self.effective_settings(idx, rect, ppp);
+
+        {
+            let st = &mut self.states[idx];
+            let dt = now.duration_since(st.last).as_secs_f32();
+            st.last = now;
+            st.sim.update(dt, &eff);
         }
 
-        let cb = render::PaintCb {
-            body: std::mem::take(&mut self.sim.body),
-            glow: std::mem::take(&mut self.sim.glow),
-            bloom: std::mem::take(&mut self.sim.bloom),
-            cols: cols_eff,
-            rows: self.settings.rows,
+        if idx == 0 {
+            self.frames += 1;
+            self.total_frames += 1;
+            let fps_elapsed = now.duration_since(self.fps_last).as_secs_f32();
+            if fps_elapsed >= 0.5 {
+                self.fps_now = self.frames as f32 / fps_elapsed;
+                self.frames = 0;
+                self.fps_last = now;
+            }
+            if self.fps_log && now.duration_since(self.fps_log_last).as_secs_f32() >= 1.5 {
+                self.fps_log_last = now;
+                let sim = &self.states[0].sim;
+                log_line(&format!(
+                    "fps={:.1} grid={}x{} body={} glow={} bloom={} sims={}",
+                    self.fps_now,
+                    sim.cols,
+                    sim.rows,
+                    sim.body.len(),
+                    sim.glow.len(),
+                    sim.bloom.len(),
+                    self.states.len()
+                ));
+            }
+        }
+
+        // Take this monitor's instance lists into the paint callback.
+        let (cb, cols, rows) = {
+            let st = &mut self.states[idx];
+            (
+                render::PaintCb {
+                    body: std::mem::take(&mut st.sim.body),
+                    glow: std::mem::take(&mut st.sim.glow),
+                    bloom: std::mem::take(&mut st.sim.bloom),
+                    cols: st.sim.cols,
+                    rows: st.sim.rows,
+                },
+                st.sim.cols,
+                st.sim.rows,
+            )
         };
+        let _ = (cols, rows);
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
 
-        if self.settings.show_fps {
+        if idx == 0 && self.settings.show_fps {
             ui.painter().text(
                 rect.left_top() + egui::vec2(12.0, 8.0),
                 egui::Align2::LEFT_TOP,
@@ -146,50 +248,126 @@ impl App {
             );
         }
 
-        let elapsed = now.duration_since(self.start).as_secs_f32();
-
-        // The primary monitor is 175% DPI while the side monitors are 125%; when these mixed-DPI
-        // monitors are spanned by one window, winit's WM_DPICHANGED handler shrinks the window
-        // to a single monitor's work area. Re-assert the full physical virtual-desktop rect
-        // until it sticks.
-        #[cfg(windows)]
-        if matches!(self.mode, Mode::Saver) && elapsed > 0.1 {
-            enforce_rect(self.hwnd, self.saver_px, &mut self.enforce_count);
-        }
-
-        match self.mode.clone() {
-            Mode::Saver | Mode::Preview => {
-                ctx.set_cursor_icon(egui::CursorIcon::None);
-                if elapsed > 1.0 {
-                    let cur = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
-                    if !self.settle_done {
-                        // Baseline cursor position once the window is in place; ignore the
-                        // synthetic mouse-move Windows sends when the window appears under it.
-                        self.settle_done = true;
-                        self.ptr_base = cur;
-                    }
-                    let mut exit = false;
-                    ctx.input(|i| {
-                        for e in &i.events {
-                            match e {
-                                egui::Event::Key { .. } | egui::Event::PointerButton { .. } => exit = true,
-                                egui::Event::PointerMoved(_) => {
-                                    if let (Some(b), Some(c)) = (self.ptr_base, cur) {
-                                        if b.distance(c) > 4.0 {
-                                            exit = true;
-                                        }
+        // Saver input handling for this viewport.
+        if matches!(&self.mode, Mode::Saver) {
+            let ctx = ui.ctx().clone();
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            let elapsed = now.duration_since(self.start).as_secs_f32();
+            if elapsed > 1.0 {
+                let cur = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
+                let st = &mut self.states[idx];
+                if !st.settle_done {
+                    st.settle_done = true;
+                    st.ptr_base = cur;
+                }
+                let mut exit = false;
+                let mut why = String::new();
+                ctx.input(|i| {
+                    for e in &i.events {
+                        match e {
+                            egui::Event::Key { .. } | egui::Event::PointerButton { .. } => {
+                                exit = true;
+                                why = format!("{e:?}");
+                            }
+                            egui::Event::PointerMoved(_) => {
+                                if let (Some(b), Some(c)) = (st.ptr_base, cur) {
+                                    if b.distance(c) > 4.0 {
+                                        exit = true;
+                                        why = format!("pointer move {b:?} -> {c:?}");
                                     }
                                 }
-                                _ => {}
                             }
+                            _ => {}
                         }
-                    });
-                    if exit {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                if exit {
+                    log_line(&format!("exit viewport={idx} elapsed={elapsed:.2} why={why}"));
+                    // Any input on any monitor ends the whole saver.
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn enforce_monitor_rect(&mut self, idx: usize, title: Option<&str>) {
+        let m = self.mons[idx];
+        let target = [m.x, m.y, m.w, m.h];
+        if idx > 0 && self.states[idx].hwnd.is_none() {
+            if let Some(t) = title {
+                self.states[idx].hwnd = find_window_by_title(t);
+            }
+        }
+        let hwnd = self.states[idx].hwnd;
+        enforce_rect(hwnd, Some(target), &mut self.states[idx].enforce_count);
+    }
+
+    fn run_saver(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        let is_saver_multi = matches!(&self.mode, Mode::Saver) && self.mons.len() > 1;
+
+        // Root monitor (index 0).
+        self.draw_monitor(ui, 0);
+        #[cfg(windows)]
+        if matches!(&self.mode, Mode::Saver) {
+            let elapsed = now.duration_since(self.start).as_secs_f32();
+            if elapsed > 0.1 {
+                self.enforce_monitor_rect(0, None);
+            }
+        }
+
+        // Every other monitor gets its own always-on-top window and its own simulation.
+        if is_saver_multi {
+            let n = self.mons.len();
+            let scale = self.system_scale.max(0.25);
+            for idx in 1..n {
+                let m = self.mons[idx];
+                let title = format!("Matrix Rain Monitor {idx}");
+                let builder = egui::ViewportBuilder::default()
+                    .with_title(title.clone())
+                    .with_position([m.x as f32 / scale, m.y as f32 / scale])
+                    .with_inner_size([m.w as f32 / scale, m.h as f32 / scale])
+                    .with_decorations(false)
+                    .with_always_on_top()
+                    .with_taskbar(false)
+                    .with_resizable(false)
+                    .with_clamp_size_to_monitor_size(false)
+                    .with_active(false);
+                let vp_id = egui::ViewportId::from_hash_of(("matrix_rain_monitor", idx));
+                let ctx2 = ctx.clone();
+                ctx2.show_viewport_immediate(vp_id, builder, |vui, _class| {
+                    self.draw_monitor(vui, idx);
+                    #[cfg(windows)]
+                    {
+                        let elapsed = Instant::now().duration_since(self.start).as_secs_f32();
+                        if elapsed > 0.1 {
+                            self.enforce_monitor_rect(idx, Some(&title));
+                        }
+                    }
+                });
+            }
+        }
+
+        // Control Panel preview embedding: reparent into the caller's window and follow its size.
+        #[cfg(windows)]
+        if let Mode::Preview { parent } = self.mode {
+            if let Some(p) = parent {
+                if let Some(h) = self.hwnd {
+                    if !self.preview_embedded {
+                        embed_preview(h, p);
+                        self.preview_embedded = true;
+                    }
+                    if !fit_preview(h, p) {
+                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                     }
                 }
             }
+        }
+
+        match self.mode.clone() {
             Mode::Shot { path, secs } => {
+                let elapsed = now.duration_since(self.start).as_secs_f32();
                 if !self.shot_sent && elapsed >= secs {
                     self.shot_sent = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
@@ -201,7 +379,6 @@ impl App {
                     })
                 });
                 if let Some(image) = shot {
-                    let path = path.clone();
                     let w = image.width() as u32;
                     let h = image.height() as u32;
                     let mut bytes = Vec::with_capacity(w as usize * h as usize * 4);
@@ -225,11 +402,11 @@ impl App {
                 }
             }
             Mode::Frames { dir, count, interval, warmup } => {
+                let elapsed = now.duration_since(self.start).as_secs_f32();
                 if elapsed < warmup {
                     ctx.request_repaint();
                     return;
                 }
-                // Request the next frame capture when it is due.
                 if !self.gif_pending && self.gif_count < count {
                     let due = match self.gif_next {
                         Some(t) => now >= t,
@@ -268,7 +445,7 @@ impl App {
                     }
                 }
             }
-            Mode::Config => {}
+            _ => {}
         }
         ctx.request_repaint();
     }
@@ -344,6 +521,15 @@ impl App {
                         .changed();
 
                     ui.separator();
+                    ui.heading("Events (off by default)");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.settings.burst_interval, 0.0..=120.0).text("Glyph burst every N s (0 = off)"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.settings.lightning_interval, 0.0..=120.0).text("Lightning flash every N s (0 = off)"))
+                        .changed();
+
+                    ui.separator();
                     ui.heading("Colours & overlay");
                     ui.horizontal(|ui| {
                         ui.label("Base colour");
@@ -368,6 +554,7 @@ impl App {
                             let show_fps = self.settings.show_fps;
                             self.settings = Settings::default();
                             self.settings.show_fps = show_fps;
+                            self.saved_status = Some("Reset to defaults (press Save to keep)".into());
                             changed = true;
                         }
                         if ui.button("Reload from file").clicked() {
@@ -408,6 +595,20 @@ struct Args {
     height: f32,
 }
 
+/// Parse the parent HWND out of `/p 1234`, `/p:1234`, `/p1234` or `/c:1234`.
+fn parse_hwnd_arg(first: &str, raw: &[String]) -> Option<isize> {
+    let rest = first
+        .get(2..)
+        .map(|s| s.trim_start_matches([':', ' ']))
+        .unwrap_or("");
+    let text = if rest.is_empty() {
+        raw.get(1).map(|s| s.as_str()).unwrap_or("").trim_start_matches(':')
+    } else {
+        rest
+    };
+    text.trim().parse::<isize>().ok().filter(|h| *h != 0)
+}
+
 fn parse_args() -> Args {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut args = Args {
@@ -421,7 +622,12 @@ fn parse_args() -> Args {
     if first.starts_with("/s") || first == "--saver" || first == "-s" {
         args.mode = Mode::Saver;
     } else if first.starts_with("/p") || first == "--preview" || first == "-p" {
-        args.mode = Mode::Preview;
+        let parent = if first == "--preview" || first == "-p" {
+            raw.get(1).and_then(|s| s.parse::<isize>().ok()).filter(|h| *h != 0)
+        } else {
+            parse_hwnd_arg(first, &raw)
+        };
+        args.mode = Mode::Preview { parent };
     } else if first.starts_with("/c") || first == "--config" || first == "-c" {
         args.mode = Mode::Config;
     } else if first == "--shot" && raw.len() >= 2 {
@@ -474,7 +680,7 @@ fn parse_args() -> Args {
     args
 }
 
-/// Virtual desktop rect in physical pixels across every monitor, plus the system DPI scale.
+/// Virtual desktop rect in points across every monitor, plus the system DPI scale.
 #[cfg(windows)]
 fn desktop_metrics() -> (f32, f32, f32, f32, f32) {
     use windows_sys::Win32::UI::HiDpi::{
@@ -502,27 +708,82 @@ fn desktop_metrics() -> (f32, f32, f32, f32, f32) {
 
 /// Virtual desktop rect in physical pixels (all monitors).
 #[cfg(windows)]
-fn desktop_rect_physical() -> (i32, i32, i32, i32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    };
+fn desktop_rect_physical() -> [i32; 4] {
     use windows_sys::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        (
+        [
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
+        ]
     }
 }
 
 #[cfg(not(windows))]
-fn desktop_rect_physical() -> (i32, i32, i32, i32) {
-    (0, 0, 1920, 1080)
+fn desktop_rect_physical() -> [i32; 4] {
+    [0, 0, 1920, 1080]
+}
+
+/// Every monitor's physical-pixel rect, primary first, then left to right.
+#[cfg(windows)]
+fn enumerate_monitors() -> Vec<Mon> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MONITORINFO};
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+
+    unsafe extern "system" fn collect(
+        hmon: *mut core::ffi::c_void,
+        _hdc: *mut core::ffi::c_void,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> i32 {
+        let list = &mut *(data as *mut Vec<Mon>);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            dwFlags: 0,
+        };
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            list.push(Mon {
+                x: mi.rcMonitor.left,
+                y: mi.rcMonitor.top,
+                w: mi.rcMonitor.right - mi.rcMonitor.left,
+                h: mi.rcMonitor.bottom - mi.rcMonitor.top,
+                primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+            });
+        }
+        1
+    }
+
+    let mut list: Vec<Mon> = Vec::new();
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let cb: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut RECT, LPARAM) -> i32 =
+            collect;
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut list as *mut _ as LPARAM);
+    }
+    if list.is_empty() {
+        let [x, y, w, h] = desktop_rect_physical();
+        list.push(Mon { x, y, w, h, primary: true });
+    }
+    list.sort_by_key(|m| (!m.primary, m.x, m.y));
+    list
+}
+
+#[cfg(not(windows))]
+fn enumerate_monitors() -> Vec<Mon> {
+    vec![Mon { x: 0, y: 0, w: 1920, h: 1080, primary: true }]
 }
 
 #[cfg(windows)]
@@ -550,23 +811,123 @@ fn enforce_rect(hwnd: Option<isize>, target: Option<[i32; 4]>, count: &mut u32) 
     }
 }
 
+#[cfg(windows)]
+fn find_window_by_title(title: &str) -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let mut wide: Vec<u16> = title.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let h = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if h.is_null() {
+            None
+        } else {
+            Some(h as isize)
+        }
+    }
+}
+
+/// Turn the winit window into a child of the Control Panel preview box.
+#[cfg(windows)]
+fn embed_preview(hwnd: isize, parent: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongPtrW, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_STYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_CAPTION, WS_CHILD,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+    use windows_sys::Win32::Foundation::RECT;
+    let h = hwnd as *mut core::ffi::c_void;
+    let p = parent as *mut core::ffi::c_void;
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_STYLE);
+        let strip = (WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+            as isize;
+        let new_style = (style & !strip) | WS_CHILD as isize;
+        SetWindowLongPtrW(h, GWL_STYLE, new_style);
+        SetParent(h, p);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(p, &mut rc) != 0 {
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                (rc.right - rc.left).max(1),
+                (rc.bottom - rc.top).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_window_alive(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    unsafe { IsWindow(hwnd as *mut core::ffi::c_void) != 0 }
+}
+
+/// Keep the preview child filling its parent; returns false once the parent window is gone.
+#[cfg(windows)]
+fn fit_preview(hwnd: isize, parent: isize) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    };
+    let h = hwnd as *mut core::ffi::c_void;
+    let p = parent as *mut core::ffi::c_void;
+    unsafe {
+        if IsWindow(p) == 0 {
+            return false;
+        }
+        let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(p, &mut pr) == 0 || GetClientRect(h, &mut cr) == 0 {
+            return true;
+        }
+        let (pw, ph) = (pr.right - pr.left, pr.bottom - pr.top);
+        let (cw, ch) = (cr.right - cr.left, cr.bottom - cr.top);
+        if pw != cw || ph != ch {
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                pw.max(1),
+                ph.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        true
+    }
+}
+
 fn main() {
+    // Release builds use the Windows GUI subsystem (no console flash when Windows launches the
+    // saver). Attach to the parent console when started from a shell so stdout/stderr still work.
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows_sys::Win32::System::Console::AttachConsole(
+            windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
+
     let args = parse_args();
     let settings = settings::load();
-    let (vx, vy, vw, vh, _dpi_scale) = desktop_metrics();
-    let (px, py, pw, ph) = desktop_rect_physical();
-    let mut saver_px: Option<[i32; 4]> = None;
-    eprintln!(
-        "matrix-rain: virtual desktop points x={vx} y={vy} w={vw} h={vh} scale={_dpi_scale}"
-    );
+    let (vx, vy, vw, vh, dpi_scale) = desktop_metrics();
+    let monitors = enumerate_monitors();
+    let root_mon = monitors[0];
+    log_line(&format!(
+        "matrix-rain: virtual desktop points x={vx} y={vy} w={vw} h={vh} scale={dpi_scale} monitors={:?}",
+        monitors
+    ));
 
     let mut viewport = egui::ViewportBuilder::default();
     match &args.mode {
         Mode::Saver => {
-            saver_px = Some([px, py, pw, ph]);
+            let scale = dpi_scale.max(0.25);
             viewport = viewport
-                .with_inner_size([vw, vh])
-                .with_position([vx, vy])
+                .with_title("Matrix Rain")
+                .with_inner_size([root_mon.w as f32 / scale, root_mon.h as f32 / scale])
+                .with_position([root_mon.x as f32 / scale, root_mon.y as f32 / scale])
                 .with_decorations(false)
                 .with_always_on_top()
                 .with_taskbar(false)
@@ -574,8 +935,13 @@ fn main() {
                 .with_clamp_size_to_monitor_size(false)
                 .with_active(true);
         }
-        Mode::Preview => {
-            viewport = viewport.with_inner_size([args.width, args.height]).with_decorations(false);
+        Mode::Preview { .. } => {
+            viewport = viewport
+                .with_title("Matrix Rain Preview")
+                .with_inner_size([200.0, 150.0])
+                .with_decorations(false)
+                .with_taskbar(false)
+                .with_resizable(false);
         }
         Mode::Shot { .. } => {
             viewport = viewport
@@ -603,10 +969,10 @@ fn main() {
     let result = eframe::run_native(
         "Matrix Rain",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, mode, settings, saver_px)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, mode, settings, monitors, dpi_scale)))),
     );
     if let Err(e) = result {
-        eprintln!("matrix-rain: {e}");
+        log_line(&format!("matrix-rain: {e}"));
         std::process::exit(1);
     }
 }
