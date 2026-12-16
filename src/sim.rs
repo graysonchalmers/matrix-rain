@@ -181,9 +181,21 @@ impl Sim {
         let negative = s.negative_every > 0 && (self.tracer_counter % s.negative_every as u64) == 0;
         let r = self.rng.f32();
         let trail_len = s.len_min as f32 + (s.len_max - s.len_min) as f32 * r.powf(1.15);
-        let depth = self.rng.f32();
+        // Tracers belong to one of `depth_layers` discrete planes (far .. near) with a little
+        // jitter inside the plane so layered glyphs don't share an identical look.
+        let layers = s.depth_layers.clamp(1, 8);
+        let plane = (self.rng.f32() * layers as f32).floor() as u32;
+        let plane = plane.min(layers - 1);
+        let jitter = (self.rng.f32() - 0.5) * 0.24;
+        let depth = ((plane as f32 + 0.5 + jitter) / layers as f32).clamp(0.0, 1.0);
+        // Far planes drift slower (parallax), near planes faster.
+        let depth_speed = if s.depth_strength > 0.001 {
+            0.42 + 0.58 * depth
+        } else {
+            1.0
+        };
         let speed = s.speed
-            * (0.62 + 0.38 * depth)
+            * depth_speed
             * (1.0 + (self.rng.f32() * 2.0 - 1.0) * s.speed_variability);
         let bright = 1.0 + (self.rng.f32() * 2.0 - 1.0) * s.brightness_variability;
         let id = self.next_tracer_id();
@@ -390,8 +402,8 @@ impl Sim {
         let accent = s.accent_color;
         let glow_on = s.glow_strength > 0.001;
         let bloom_on = s.bloom_strength > 0.001;
-        let glow_spread = s.glow_expand.clamp(1.0, 1.9);
-        let bloom_spread = (s.glow_expand * 1.0).clamp(1.0, 1.95);
+        let glow_spread = s.glow_expand.clamp(1.0, 1.95);
+        let bloom_spread = s.glow_expand.clamp(1.0, 1.97);
         let fl = self.flash.clamp(0.0, 1.0);
         let flash_k = fl * 0.25;
 
@@ -405,12 +417,12 @@ impl Sim {
             let ds = s.depth_strength;
             let d = if ds > 0.001 { c.depth } else { 1.0 };
             let far = (1.0 - d) * ds;
-            // Depth cues: far planes are dimmer, smaller and blurrier; near planes are fuller.
-            let depth_dim = 1.0 - 0.5 * far;
-            // Near planes are slightly oversized (spread > 1 overlaps neighbouring cells for a
-            // layered, in-front-of look); far planes shrink.
-            let depth_size = 1.12 - 0.42 * far;
-            let depth_blur = 0.55 * far;
+            // Depth cues: far planes are dimmer, smaller, blurrier and cooler; near planes are
+            // fuller, crisper and slightly oversized (spread > 1 overlaps neighbouring cells so
+            // the near planes visibly sit in front of the others).
+            let depth_dim = 1.0 - 0.55 * far;
+            let depth_size = 1.20 - 0.58 * far;
+            let depth_blur = 0.90 * far;
             let mut inten = c.intensity.min(1.0);
             if fb > 0 {
                 let from_bottom = (rows - 1 - row) as f32;
@@ -429,11 +441,11 @@ impl Sim {
             } else {
                 [base[0] * c.bright, base[1] * c.bright, base[2] * c.bright]
             };
-            // Far planes drift slightly cooler (less red, a little more blue).
+            // Far planes drift cooler (less red, a little more blue) like atmospheric haze.
             if !is_head && far > 0.0 {
-                rgb[0] *= 1.0 - 0.35 * far;
-                rgb[1] *= 1.0 - 0.05 * far;
-                rgb[2] *= 1.0 + 0.25 * far;
+                rgb[0] *= 1.0 - 0.46 * far;
+                rgb[1] *= 1.0 - 0.10 * far;
+                rgb[2] *= 1.0 + 0.38 * far;
             }
             // Burst cells glow in the accent colour; a lightning flash lifts colours toward white.
             let burst = c.burst.clamp(0.0, 1.0);
@@ -448,8 +460,8 @@ impl Sim {
                     *ch += (1.0 - *ch) * flash_k;
                 }
             }
-            let lod = (s.char_blur + depth_blur + (1.0 - inten).powi(2) * s.trail_blur).clamp(0.0, 1.9);
-            let body_dim = if is_head { 1.0 - 0.3 * far } else { depth_dim };
+            let lod = (s.char_blur + depth_blur + (1.0 - inten).powi(2) * s.trail_blur).clamp(0.0, 2.6);
+            let body_dim = if is_head { 1.0 - 0.35 * far } else { depth_dim };
 
             self.body.push(Instance {
                 pos: [col as f32, row as f32],
@@ -460,53 +472,63 @@ impl Sim {
                 lod,
             });
 
-            if glow_on && (is_head || inten > 0.2 || burst > 0.05) {
+            if glow_on && (is_head || inten > 0.15 || burst > 0.05) {
                 let g = if is_head {
                     1.0
                 } else {
                     inten * inten * inten
                 };
-                let depth_glow = 0.45 + 0.9 * d;
+                // Near planes carry a stronger, wider halo; far planes a faint soft one.
+                let depth_glow = 0.28 + 1.0 * d;
                 let ga = (g * s.glow_strength * depth_glow * (1.0 + fl * 1.2)
                     + burst * s.glow_strength * 0.9)
-                    .clamp(0.0, 1.5);
+                    .clamp(0.0, 1.6);
                 if ga > 0.03 {
                     self.glow.push(Instance {
                         pos: [col as f32, row as f32],
                         glyph: c.ch as u32,
                         rgb,
                         alpha: ga,
-                        spread: glow_spread * (0.8 + 0.2 * d),
-                        lod: (s.char_blur + depth_blur + 0.55).clamp(0.0, 1.95),
+                        spread: glow_spread * (0.72 + 0.28 * d),
+                        lod: (s.char_blur + depth_blur + 1.00).clamp(0.0, 2.8),
                     });
                 }
             }
-            if bloom_on && (is_head || inten > 0.5 || burst > 0.05) {
+            if bloom_on && (is_head || inten > 0.42 || burst > 0.05) {
                 let b = if is_head { 1.0 } else { inten * inten };
-                let depth_bloom = 0.4 + 0.8 * d;
+                let depth_bloom = 0.25 + 0.95 * d;
                 let ba = (b * s.bloom_strength * depth_bloom * (1.0 + fl * 0.8)
                     + burst * s.bloom_strength * 0.8)
-                    .clamp(0.0, 1.5);
+                    .clamp(0.0, 1.6);
                 if ba > 0.03 {
                     self.bloom.push(Instance {
                         pos: [col as f32, row as f32],
                         glyph: c.ch as u32,
                         rgb,
                         alpha: ba,
-                        spread: bloom_spread * (0.8 + 0.2 * d),
-                        lod: (s.char_blur + depth_blur + 1.05).clamp(0.0, 1.95),
+                        spread: bloom_spread * (0.72 + 0.28 * d),
+                        lod: (s.char_blur + depth_blur + 1.80).clamp(0.0, 3.4),
                     });
                 }
                 if is_head {
-                    // Extra wide, very soft halo around each tracer head. One extra quad per
-                    // head only, so the fill cost stays negligible.
+                    // Two extra soft halo quads per tracer head only (never per glyph), so the
+                    // fill cost stays negligible: a mid halo and a very wide atmospheric one.
+                    let dk = 0.55 + 0.45 * d;
                     self.bloom.push(Instance {
                         pos: [col as f32, row as f32],
                         glyph: c.ch as u32,
                         rgb: accent,
-                        alpha: (s.bloom_strength * 0.85).clamp(0.0, 1.5),
-                        spread: (s.glow_expand * 1.08).clamp(1.0, 1.98),
-                        lod: (s.char_blur + 1.55).clamp(0.0, 1.98),
+                        alpha: (s.bloom_strength * 0.95 * dk).clamp(0.0, 1.8),
+                        spread: (s.glow_expand * 1.45).clamp(1.0, 3.0),
+                        lod: (s.char_blur + 2.70).clamp(0.0, 3.2),
+                    });
+                    self.bloom.push(Instance {
+                        pos: [col as f32, row as f32],
+                        glyph: c.ch as u32,
+                        rgb: accent,
+                        alpha: (s.bloom_strength * 0.70 * dk).clamp(0.0, 1.6),
+                        spread: 3.60,
+                        lod: 4.20,
                     });
                 }
             }

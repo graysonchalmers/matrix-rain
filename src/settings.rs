@@ -42,6 +42,8 @@ pub struct Settings {
     pub bloom_strength: f32,
     /// Depth layering: far tracers are dimmer, smaller, blurrier and slower (0 = flat).
     pub depth_strength: f32,
+    /// Number of discrete depth planes glyphs sit on (1 = flat, 3-6 = layered).
+    pub depth_layers: u32,
     /// Rows over which printed glyphs fade out at the bottom edge (0 = hard cut).
     pub fade_bottom: u32,
     /// Mean seconds between glyph burst events (0 disables).
@@ -68,12 +70,13 @@ impl Default for Settings {
             negative_every: 8,
             base_color: [0.46, 0.86, 0.48],
             accent_color: [0.88, 1.0, 0.94],
-            char_blur: 0.26,
-            trail_blur: 0.62,
-            glow_strength: 1.15,
-            glow_expand: 1.80,
-            bloom_strength: 0.70,
-            depth_strength: 0.75,
+            char_blur: 0.30,
+            trail_blur: 0.78,
+            glow_strength: 1.40,
+            glow_expand: 1.88,
+            bloom_strength: 0.95,
+            depth_strength: 0.90,
+            depth_layers: 5,
             fade_bottom: 6,
             burst_interval: 0.0,
             lightning_interval: 0.0,
@@ -100,6 +103,7 @@ impl Settings {
         self.glow_expand = self.glow_expand.clamp(1.0, 2.0);
         self.bloom_strength = self.bloom_strength.clamp(0.0, 1.5);
         self.depth_strength = self.depth_strength.clamp(0.0, 1.0);
+        self.depth_layers = self.depth_layers.clamp(1, 8);
         self.fade_bottom = self.fade_bottom.min(self.rows);
         self.burst_interval = self.burst_interval.clamp(0.0, 600.0);
         self.lightning_interval = self.lightning_interval.clamp(0.0, 600.0);

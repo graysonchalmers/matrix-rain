@@ -508,16 +508,19 @@ impl App {
                         .add(egui::Slider::new(&mut self.settings.trail_blur, 0.0..=1.0).text("Fading trail blur"))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut self.settings.glow_strength, 0.0..=1.5).text("Glow strength"))
+                        .add(egui::Slider::new(&mut self.settings.glow_strength, 0.0..=2.0).text("Glow strength"))
                         .changed();
                     changed |= ui
                         .add(egui::Slider::new(&mut self.settings.glow_expand, 1.0..=2.0).text("Glow spread"))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut self.settings.bloom_strength, 0.0..=1.2).text("Wide bloom strength"))
+                        .add(egui::Slider::new(&mut self.settings.bloom_strength, 0.0..=1.5).text("Wide bloom strength"))
                         .changed();
                     changed |= ui
                         .add(egui::Slider::new(&mut self.settings.depth_strength, 0.0..=1.0).text("Depth layering"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.settings.depth_layers, 1..=8).text("Depth levels (planes)"))
                         .changed();
 
                     ui.separator();

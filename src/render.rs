@@ -18,7 +18,8 @@ pub const ATLAS_ROWS: u32 = 7;
 /// Glyph occupies 64 px of a 128 px tile, padded by 32 px on every side.
 pub const GLYPH_SCALE: f32 = 64.0 / 128.0;
 pub const GLYPH_INSET: f32 = 32.0 / 128.0;
-const ATLAS_MIPS: u32 = 3;
+/// 6 mips: levels 0-2 sharpen the body text, levels 3-5 are the soft glow/bloom blobs.
+const ATLAS_MIPS: u32 = 6;
 
 const ATLAS_PNG: &[u8] = include_bytes!("../assets/atlas.png");
 

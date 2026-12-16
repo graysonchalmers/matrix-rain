@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 - 2026-12-15
+
+- Discrete depth planes: new `depth_layers` setting (default 5, 1 to 8). Every tracer belongs to
+  one plane with a little jitter inside it; plane controls size, brightness, blur, colour
+  temperature and speed (far planes smaller, dimmer, blurrier, cooler, slower). `depth_strength`
+  default raised to 0.90 and the cues strengthened.
+- Deeper glow/bloom: the glyph atlas now builds 6 mips instead of 3, so soft glyph blobs at high
+  LOD are actually blurry instead of tiny; glow pass, bloom pass and the two per-head halo quads
+  sample those deep mips and expand wider (halo quads up to 3.6 cells).
+- Richer defaults: `char_blur` 0.30, `trail_blur` 0.78, `glow_strength` 1.40, `glow_expand` 1.88,
+  `bloom_strength` 0.95. Glow/bloom thresholds lowered so trailing glyphs glow softly too.
+- Settings dialog: new "Depth levels (planes)" slider; glow/bloom sliders widened to the real
+  ranges (glow up to 2.0, bloom up to 1.5).
+- Frame rate unchanged: steady 60 fps on the 3-monitor mixed-DPI setup with 3 independent sims.
+
 ## 0.3.0 - 2026-12-15
 
 - Per-monitor independent rain: one borderless always-on-top window per monitor, each with its

@@ -25,6 +25,10 @@ negative streams) and rebuilds it from scratch:
   its own random stream (independent rain on every screen, works with mixed-DPI setups)
 - **native screensaver modes**: `/s` run, `/c` settings, `/p <hwnd>` embeds into the Windows
   Screen Saver preview box; installed to System32 with a proper icon and version resource
+- **depth**: glyphs sit on 5 discrete depth planes (configurable 1 to 8); far planes are smaller,
+  dimmer, blurrier, cooler and slower, near planes larger and crisper
+- **glow & bloom**: adaptive glow pass plus a wide multi-mip bloom, with two soft halo quads per
+  tracer head
 - **optional events**: glyph bursts and lightning flashes (off by default)
 - **sane settings**: named JSON at `%APPDATA%\MatrixRain\settings.json` plus a small dialog
 - **no telemetry, no auto-update, no hardware probing**
@@ -82,12 +86,12 @@ fall back to defaults. Copy the file to share a preset.
 | `negative_every` | 8 | Every Nth tracer prints dim (0 = off) |
 | `base_color` | [0.46, 0.86, 0.48] | Body glyph colour |
 | `accent_color` | [0.88, 1.0, 0.94] | Head / glow colour |
-| `char_blur` | 0.26 | Per-character blur (atlas mip offset, 0 = crisp) |
-| `trail_blur` | 0.62 | Extra blur on fading trail glyphs |
-| `glow_strength` | 1.15 | Additive glow strength |
-| `glow_expand` | 1.80 | Glow spread (1.0-2.0) |
-| `bloom_strength` | 0.70 | Wide soft bloom pass strength (heads also get a wide halo) |
-| `depth_strength` | 0.75 | Depth layering (far streams dim/cool/small/soft/slow; near slightly oversized) |
+| `char_blur` | 0.30 | Per-character blur (atlas mip offset, 0 = crisp) |
+| `trail_blur` | 0.78 | Extra blur on fading trail glyphs |
+| `glow_strength` | 1.40 | Additive glow strength |
+| `glow_expand` | 1.88 | Glow spread (1.0-2.0) |
+| `bloom_strength` | 0.95 | Wide soft bloom pass strength (heads also get a wide halo) |
+| `depth_strength` | 0.90 | Depth layering (far streams dim/cool/small/soft/slow; near slightly oversized) |
 | `fade_bottom` | 6 | Rows of bottom-edge fade |
 | `burst_interval` | 0.0 | Mean seconds between glyph burst events (0 = off) |
 | `lightning_interval` | 0.0 | Mean seconds between whole-screen lightning flashes (0 = off) |
